@@ -9,69 +9,84 @@ The generator call uses `do_sample=False` so retrieval and metric
 reproducibility hold across runs.
 """
 import re
-from typing import Tuple
+import numpy as np
+from typing import List, Dict, Any
+from .models import Citation, RAGResponse
 
-PROMPT_TEMPLATE = """\
-You are answering a recipe question. Use ONLY the numbered sources below.
-Cite each claim with the source number in square brackets, e.g. [1].
-If the sources do not contain the answer, say: I cannot answer this from the available sources.
+CITATION_RE = re.compile(r"\[(\d+)\]")
 
-Sources:
-{sources}
+def run_rag_pipeline(question: str, k: int, embedder, generator, weaviate_client) -> RAGResponse:
+    # Sentinel Refusal Response
+    sentinel_response = RAGResponse(
+        answer="I cannot answer this from the available sources",
+        citations=[],
+        confidence=0.0
+    )
 
-Question: {question}
-Answer:"""
+    # 1. Retrieval
+    vector = embedder.encode(question).tolist()
+    
+    try:
+        res = (
+            weaviate_client.query.get("Chunk", ["text", "chunk_id"])
+            .with_near_vector({"vector": vector})
+            .with_additional(["distance"])
+            .with_limit(k)
+            .do()
+        )
+        chunks = res.get("data", {}).get("Get", {}).get("Chunk", [])
+    except Exception:
+        chunks = []
 
-SENTINEL = "I cannot answer this from the available sources"
-CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+    if not chunks:
+        return sentinel_response
+
+    # 2. Prompt Assembly
+    context_str = ""
+    for idx, chunk in enumerate(chunks, start=1):
+        context_str += f"[{idx}] {chunk['text']}\n"
+
+    prompt = (
+        f"Background Context:\n{context_str}\n"
+        f"Instructions: Answer the question based tightly on the context above. "
+        f"Cite the source number in square brackets like [1] for every claim you make.\n"
+        f"Question: {question}\nAnswer:"
+    )
+
+    # 3. Generation
+    gen_out = generator(prompt, max_new_tokens=256, do_sample=False)
+    generated_text = gen_out[0]["generated_text"]
+
+    # 4. Citation Extraction & Grounding
+    matches = CITATION_RE.findall(generated_text)
+    valid_citations: List[Citation] = []
+    seen_chunk_ids = set()
+    scores = []
+
+    for m in matches:
+        source_idx = int(m)
+    
+        if 1 <= source_idx <= len(chunks):
+            target_chunk = chunks[source_idx - 1]
+            c_id = target_chunk["chunk_id"]
+            
+            if c_id not in seen_chunk_ids:
+                seen_chunk_ids.add(c_id)
+               
+                distance = target_chunk.get("_additional", {}).get("distance", 0.0)
+                score = float(np.clip(1.0 - distance, 0.0, 1.0))
+                
+                valid_citations.append(Citation(chunk_id=c_id, score=score))
+                scores.append(score)
 
 
-def assemble_prompt(question: str, chunks: list[dict]) -> Tuple[str, dict[int, dict]]:
-    """Number the retrieved chunks 1..k and substitute into the prompt template.
+    if not valid_citations:
+        return sentinel_response
 
-    Returns (prompt_str, {citation_index: chunk_dict}).
-    """
-    # TODO: walk the chunks list, build numbered source lines, and call
-    #       PROMPT_TEMPLATE.format(...). Return the prompt string and the
-    #       index→chunk mapping. Index starts at 1, not 0.
-    raise NotImplementedError
+    confidence = float(np.mean(scores)) if scores else 0.0
 
-
-def extract_citations(answer: str, numbered: dict[int, dict]) -> list[dict]:
-    """Pull [N]-style markers from `answer` and resolve to retrieved chunks.
-
-    Each return value is shaped {"chunk_id": int, "score": float}. Only
-    indices that are present in `numbered` are returned; duplicates are
-    de-duplicated.
-    """
-    # TODO: iterate CITATION_PATTERN.finditer(answer), look up each index
-    #       in `numbered`, and emit one {"chunk_id", "score"} dict per
-    #       unique index that maps to a real retrieved chunk.
-    raise NotImplementedError
-
-
-def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4) -> dict:
-    """Run the four-stage RAG pipeline.
-
-    Returns a dict {"answer": str, "citations": list[dict], "confidence": float}.
-
-    Grounding contract:
-    - If Weaviate returns zero chunks → return SENTINEL with citations=[]
-      and confidence=0.0.
-    - If the generator returns text with no resolvable citation
-      markers → also return SENTINEL with citations=[] and
-      confidence=0.0. (This is the "refuse rather than hallucinate"
-      rule the autograder enforces.)
-    """
-    # TODO:
-    # 1. Encode `question` with `embedder` and query Weaviate via
-    #    `with_near_vector` for top-k chunks (the Weaviate class is
-    #    `vectorizer=none`, so `with_near_text` would fail at runtime).
-    # 2. If retrieved == [], return the sentinel-shaped dict.
-    # 3. assemble_prompt(question, retrieved) → (prompt, numbered).
-    # 4. Run the generator with do_sample=False and max_new_tokens=256.
-    # 5. extract_citations(raw, numbered).
-    # 6. If no citations resolved → return the sentinel-shaped dict.
-    # 7. confidence = mean(citation scores), clipped to [0, 1].
-    # 8. Return {"answer": raw, "citations": citations, "confidence": confidence}.
-    raise NotImplementedError
+    return RAGResponse(
+        answer=generated_text,
+        citations=valid_citations,
+        confidence=confidence
+    )
